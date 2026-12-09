@@ -4946,7 +4946,7 @@ function renderStations(){
   });
 }
 /* ================= 3D LAB (three.js, inlined) ================= */
-let scene,camera,renderer,raycaster,pointer,stationMeshes=[],labelSprites=[],ellieMesh,keys={},camYaw=0,camPos={x:0,z:6};
+let scene,camera,renderer,raycaster,pointer,stationMeshes=[],labelSprites=[],ellieMesh,keys={},camYaw=0,camPos={x:0,z:4.5}; // ROUND 3: spawn z is 4.5 — the per-frame clamp below pulls any larger z back on the first frame, so (0,2.6,6) was never the real first-load camera.
 function skyTex(top,bottom){const c=document.createElement("canvas");c.width=4;c.height=256;const g=c.getContext("2d");const gr=g.createLinearGradient(0,0,0,256);gr.addColorStop(0,top);gr.addColorStop(1,bottom);g.fillStyle=gr;g.fillRect(0,0,4,256);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t;}
 function labelSprite(text,color){
   const c=document.createElement("canvas");c.width=512;c.height=128;const x=c.getContext("2d");
@@ -5022,12 +5022,26 @@ function init3D(){
     labelSprites.forEach(s=>{
       const b=s.userData.basePos||s.position;
       const d=Math.hypot(camera.position.x-b.x,camera.position.y-b.y,camera.position.z-b.z);
-      const w=Math.max(1.1,Math.min(2.6,d*0.28));s.scale.set(w,w/4,1);
-      // clamp the label fully inside the canvas at any reachable camera angle
+      // ROUND 3 — a sprite's on-screen size is set by view-space depth, not
+      // by the straight-line distance d. Compute depth first (the 0.0001
+      // floor is only a divide-by-zero guard for a label sitting exactly in
+      // the camera plane; any larger floor makes every NDC<->world move
+      // overshoot by floor/trueDepth, which once threw a near-plane label
+      // clean off the canvas), then cap the scale so a label the camera walks
+      // up to can never span more than 60% of the canvas (hw 0.30 NDC). The
+      // 0.40 cap left too little vertical room when several near labels crowd
+      // one side of the frame (far-corner view), so the de-collision could not
+      // separate them; 0.30 still leaves every label readable. At first load
+      // only Weather Window is near the cap (306→293 px), so spawn sizes are
+      // essentially unchanged.
       const to=new THREE.Vector3().subVectors(b,camera.position);
       const fwd=new THREE.Vector3();camera.getWorldDirection(fwd);
-      const depth=Math.max(0.5,to.dot(fwd));
+      const depth=Math.max(0.0001,to.dot(fwd));
       const tanV=Math.tan(THREE.MathUtils.degToRad(camera.fov/2)),tanH=tanV*camera.aspect;
+      let w=Math.max(1.1,Math.min(2.6,d*0.28));
+      w=Math.min(w,0.6*depth*tanH);
+      s.scale.set(w,w/4,1);
+      // clamp the label fully inside the canvas at any reachable camera angle
       const v=new THREE.Vector3(b.x,b.y,b.z).project(camera);
       const hW=Math.min((s.scale.x/2)/(depth*tanH)+0.04,0.96),hH=Math.min((s.scale.y/2)/(depth*tanV)+0.04,0.96);
       const cx=Math.max(-1+hW,Math.min(1-hW,v.x)),cy=Math.max(-1+hH,Math.min(1-hH,v.y));
@@ -5035,6 +5049,110 @@ function init3D(){
       const up=new THREE.Vector3(0,1,0).applyQuaternion(camera.quaternion);
       s.position.copy(b).addScaledVector(right,(cx-v.x)*depth*tanH).addScaledVector(up,(cy-v.y)*depth*tanV);
     });
+    // ROUND 3 — de-collide labels. The edge clamp above keeps each label
+    // inside the canvas, but it can push a near label inward on top of a
+    // farther one: at first load the front Life/Electric labels land on the
+    // back Matter/Forces labels. Resolve overlaps in screen space from the
+    // labels' TRUE projected rects (corner projection, view-space depth),
+    // recomputed from the base anchors every frame so shifts never accumulate.
+    // Two stages: (1) pairwise relaxation — small nudges, keeps one row;
+    // (2) lane assignment — any label still overlapping after stage 1 is
+    // shifted vertically by the smallest amount that clears its neighbours
+    // (crowded views where three pills cannot fit side by side).
+    (function(){
+      const n=labelSprites.length;
+      const tanV=Math.tan(THREE.MathUtils.degToRad(camera.fov/2)),tanH=tanV*camera.aspect;
+      const right=new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion);
+      const up=new THREE.Vector3(0,1,0).applyQuaternion(camera.quaternion);
+      const cx=[],cy=[],hw=[],hh=[],dep=[],on=[];
+      for(let i=0;i<n;i++){
+        const s=labelSprites[i];
+        const p=new THREE.Vector3(s.position.x,s.position.y,s.position.z).project(camera);
+        const to=new THREE.Vector3().subVectors(s.position,camera.position);
+        const fwd=new THREE.Vector3();camera.getWorldDirection(fwd);
+        on[i]=to.dot(fwd)>0.01&&p.z<1;
+        dep[i]=Math.max(0.0001,to.dot(fwd));
+        hw[i]=(s.scale.x/2)/(dep[i]*tanH);
+        hh[i]=(s.scale.y/2)/(dep[i]*tanV);
+        cx[i]=p.x;cy[i]=p.y;
+      }
+      const GAP=0.02;
+      const loX=i=>-1+hw[i]+GAP,hiX=i=>1-hw[i]-GAP,loY=i=>-1+hh[i]+GAP,hiY=i=>1-hh[i]-GAP;
+      // stage 1: pairwise relaxation, smallest-penetration axis first.
+      // Pushes are water-filled against each label's room to the canvas edge
+      // and never overshoot it, so a label pinned at an edge gives its share
+      // of the push to the other label instead of bouncing back.
+      for(let pass=0;pass<4;pass++){
+        for(let i=0;i<n;i++){if(!on[i])continue;
+          for(let j=i+1;j<n;j++){if(!on[j])continue;
+            const ox=(hw[i]+hw[j]+GAP)-Math.abs(cx[i]-cx[j]);
+            const oy=(hh[i]+hh[j]+GAP)-Math.abs(cy[i]-cy[j]);
+            if(ox<=0||oy<=0)continue;
+            if(ox<=oy){
+              const dir=cx[i]<cx[j]?-1:1;
+              const rI=Math.max(0,dir<0?cx[i]-loX(i):hiX(i)-cx[i]);
+              const rJ=Math.max(0,dir<0?hiX(j)-cx[j]:cx[j]-loX(j));
+              let rem=ox;
+              let mi=Math.min(rem*(rI/((rI+rJ)||1)),rI);rem-=mi;
+              let mj=Math.min(rem,rJ);rem-=mj;
+              mi+=Math.min(rem,rI-mi);
+              cx[i]+=dir*mi;cx[j]-=dir*mj;
+            }else{
+              const dir=cy[i]<cy[j]?-1:1;
+              const rI=Math.max(0,dir<0?cy[i]-loY(i):hiY(i)-cy[i]);
+              const rJ=Math.max(0,dir<0?hiY(j)-cy[j]:cy[j]-loY(j));
+              let rem=oy;
+              let mi=Math.min(rem*(rI/((rI+rJ)||1)),rI);rem-=mi;
+              let mj=Math.min(rem,rJ);rem-=mj;
+              mi+=Math.min(rem,rI-mi);
+              cy[i]+=dir*mi;cy[j]-=dir*mj;
+            }
+          }
+        }
+      }
+      // stage 2: lane assignment, iterated to a fixed point. Any label still
+      // overlapping a neighbour is shifted vertically by the smallest amount
+      // that clears EVERY other visible label at its current position — not
+      // just the ones placed before it, because a one-shot left-to-right pass
+      // can move a label onto one that has not been placed yet. Labels are
+      // revisited until none moves; a label that already clears its
+      // neighbours is not moved at all.
+      const vis=[];
+      for(let i=0;i<n;i++)if(on[i])vis.push(i);
+      vis.sort((a,b)=>cx[a]-cx[b]||a-b);
+      for(let pass=0;pass<6;pass++){
+        let moved=false;
+        for(const i of vis){
+          let best=0,bestAbs=Infinity;
+          const cands=[0];
+          for(const j of vis){if(j===i)continue;
+            // +0.002 overshoot: without it a candidate lands exactly on the
+            // clearance boundary and floating-point rounding can read it as
+            // still overlapping, so the only feasible move is rejected.
+            cands.push((cy[j]+hh[j]+GAP+hh[i])-cy[i]+0.002);
+            cands.push((cy[j]-hh[j]-GAP-hh[i])-cy[i]-0.002);
+          }
+          for(const dy of cands){
+            const ny=cy[i]+dy;
+            if(ny<loY(i)||ny>hiY(i))continue;
+            let clear=true;
+            for(const j of vis){if(j===i)continue;
+              if(Math.abs(cx[i]-cx[j])<hw[i]+hw[j]+GAP&&Math.abs(ny-cy[j])<hh[i]+hh[j]+GAP){clear=false;break;}
+            }
+            if(clear&&Math.abs(dy)<bestAbs){best=dy;bestAbs=Math.abs(dy);}
+          }
+          if(Math.abs(best)>1e-9){cy[i]+=best;moved=true;}
+        }
+        if(!moved)break;
+      }
+      // write the resolved centres back to world space (same depth, so each
+      // pill stays on its station's depth plane)
+      for(let i=0;i<n;i++){if(!on[i])continue;
+        const s=labelSprites[i];
+        const p=new THREE.Vector3(s.position.x,s.position.y,s.position.z).project(camera);
+        s.position.addScaledVector(right,(cx[i]-p.x)*dep[i]*tanH).addScaledVector(up,(cy[i]-p.y)*dep[i]*tanV);
+      }
+    })();
     ellieMesh.rotation.y=Math.sin(t*0.8)*0.4;
     scene.traverse(o=>{if(o.userData&&o.userData.bob!==undefined){o.position.y=0.5+Math.sin(t+o.userData.bob)*0.4+ (o.userData.bob%1)*0.4;}});
     renderer.render(scene,camera);
